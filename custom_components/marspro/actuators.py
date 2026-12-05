@@ -15,6 +15,7 @@ When the device does not answer the configuration read in time we fall back to
 the previous partial write rather than dropping the command: same observable
 behaviour as before, minus the protection.
 """
+import copy
 import logging
 
 _LOGGER = logging.getLogger(__name__)
@@ -171,4 +172,54 @@ async def async_set_outlet(hass, state: dict, serial: str, model: str,
             )
 
         hass.loop.call_later(RELAY_SETTLE_DELAY, _late_refresh)
+    return True
+
+
+# After a write, the live frame and the configuration are read again so the
+# entity shows what the device actually does, not what was asked for.
+WRITE_REFRESH_DELAY = 3.0
+
+
+def is_auto(obj: dict | None) -> bool:
+    """An actuator runs a program (timer, cycle, environment) when it carries a
+    ``modeType``; manual mode is expressed by the field's absence."""
+    return isinstance(obj, dict) and obj.get("modeType") not in (None, 0)
+
+
+async def async_update_config_object(hass, state: dict, serial: str, model: str,
+                                     key_path: list, mutate) -> bool:
+    """Read the object at ``key_path``, let ``mutate`` change it, write it back.
+
+    ``mutate(obj)`` edits a copy of the device's current object in place and
+    returns False when there is nothing to write. The device replaces the whole
+    object, so every field ``mutate`` does not touch is sent back unchanged —
+    a program's schedule, mode and limits survive a speed or brightness change.
+
+    Unlike `async_set_config_field`, this refuses to write when the current
+    object cannot be read: picking the right field depends on the active mode,
+    and guessing it could switch a running program off.
+    """
+    mqtt = state.get("mqtt")
+    if mqtt is None:
+        return False
+    reply = await mqtt.request(serial, model, "getConfigFile", {"pid": serial},
+                               timeout=CONFIG_READ_TIMEOUT)
+    current = _object_at(reply, key_path) or _object_at(_cached_reply(state, serial), key_path)
+    current = copy.deepcopy(current)  # nested lists (timePeriod) must not alias the cache
+    if current is None:
+        _LOGGER.warning("Mars Pro: cannot read %s from %s — write skipped",
+                        "/".join(str(k) for k in key_path), serial)
+        return False
+    if mutate(current) is False:
+        return True
+    command = {"pid": serial, "keyPath": list(key_path), key_path[-1]: current}
+    await hass.async_add_executor_job(mqtt.publish, serial, model, "setConfigField", command)
+
+    def _refresh() -> None:
+        hass.async_create_task(mqtt.request(serial, model, "getDevSta", {"pid": serial},
+                                            timeout=STATE_READ_TIMEOUT))
+        hass.async_create_task(mqtt.request(serial, model, "getConfigFile", {"pid": serial},
+                                            timeout=STATE_READ_TIMEOUT))
+
+    hass.loop.call_later(WRITE_REFRESH_DELAY, _refresh)
     return True

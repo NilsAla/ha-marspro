@@ -6,7 +6,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import DeviceInfo
 from .const import DOMAIN, ACTUATORS_IHUB10, ACTUATORS_CB43, DEVICE_IHUB10, DEVICE_CB43
-from .actuators import async_set_config_field
+from .actuators import async_set_config_field, async_update_config_object, is_auto
+from .climate_config import MODE_NAMES, config_file
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,7 +69,13 @@ class MarsProLight(LightEntity):
     def available(self):
         return self._serial in self._state["live_data"]
 
+    @property
+    def extra_state_attributes(self):
+        obj = (config_file(self._state, self._serial).get("device") or {}).get(self._actuator) or {}
+        return {"mode": MODE_NAMES.get(obj.get("modeType"), "manual" if obj else None)}
+
     async def async_turn_on(self, **kwargs):
+        has_brightness = "brightness" in kwargs
         brightness = kwargs.get("brightness", 255)
         new_level = int(brightness * 100 / 255)
         new_level = max(5, min(100, round(new_level / 5) * 5))
@@ -82,12 +89,40 @@ class MarsProLight(LightEntity):
         if hasattr(self, "_debounce") and self._debounce:
             self._debounce.cancel()
 
+        def mutate(obj: dict):
+            """Write the brightness where the active mode reads it.
+
+            A timer program (modeType 1) runs each period at its own
+            ``timePeriod[].brightness`` — that is what the controller changes
+            when the brightness is adjusted while the timer keeps running. In
+            PPFD mode (12) the cap is ``ppfdMaxBrightness``. Manual mode uses
+            ``mLevel``.
+            """
+            mode = obj.get("modeType")
+            if is_auto(obj):
+                if not has_brightness:
+                    return False  # the program decides when the light is on
+                if mode == 12:
+                    obj["ppfdMaxBrightness"] = new_level
+                    return True
+                periods = obj.get("timePeriod")
+                if isinstance(periods, list) and periods:
+                    for period in periods:
+                        if isinstance(period, dict):
+                            period["brightness"] = new_level
+                    return True
+                _LOGGER.warning("Mars Pro: %s light mode %s has no timer periods — "
+                                "brightness not written", self._serial, mode)
+                return False
+            obj["mOnOff"] = 1
+            obj["mLevel"] = new_level
+            return True
+
         async def _do_send():
             self._last_sent_level = new_level
-            await async_set_config_field(
+            await async_update_config_object(
                 self.hass, self._state, self._serial, self._model,
-                ["device", self._actuator],
-                {"mOnOff": 1, "mLevel": new_level},
+                ["device", self._actuator], mutate,
             )
 
         self._debounce = self.hass.loop.call_later(0.5,

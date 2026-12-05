@@ -6,7 +6,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import DeviceInfo
 from .const import DOMAIN, ACTUATORS_IHUB10, ACTUATORS_CB43, DEVICE_IHUB10, DEVICE_CB43
-from .actuators import async_set_config_field
+import math
+
+from .actuators import async_set_config_field, async_update_config_object, is_auto
+from .climate_config import MODE_NAMES, config_file
+
+# The vendor app limits the inline blower's speed range in environmental mode
+# to 25-100 % (iClint/MarsHydroAPIDocs).
+BLOWER_MIN_AUTO = 25
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,36 +72,91 @@ class MarsProFan(FanEntity):
         return bool(act.get("on", 0))
 
     @property
+    def _levels(self) -> int:
+        """The oscillating fan has 10 speed steps; the inline blower runs 0-100 %."""
+        return 10 if self._actuator == "fan" else 100
+
+    @property
     def percentage(self):
         data = self._state["live_data"].get(self._serial, {})
         devsta = data.get("getDevSta", {}).get("data", {})
         act = devsta.get(self._actuator, {})
-        return int(act.get("level", 0))
+        level = int(act.get("level", 0))
+        # Steps 1-10 are shown as 10-100 % (step 5 = 50 %), not as "5 %".
+        return level * 100 // self._levels
 
     @property
     def speed_count(self):
-        return 10 if "fan" in self._actuator else 100
+        return self._levels
+
+    @property
+    def extra_state_attributes(self):
+        obj = (config_file(self._state, self._serial).get("device") or {}).get(self._actuator) or {}
+        attrs = {"mode": MODE_NAMES.get(obj.get("modeType"), "manual" if obj else None)}
+        if self._actuator == "fan":
+            attrs["level"] = self.percentage // 10 if self.percentage is not None else None
+        if "maxSpeed" in obj:
+            attrs["max_speed"] = obj["maxSpeed"]
+        if "minSpeed" in obj:
+            attrs["min_speed"] = obj["minSpeed"]
+        return attrs
 
     @property
     def available(self):
         return self._serial in self._state["live_data"]
 
+    def _to_level(self, percentage: int) -> int:
+        if self._levels == 10:
+            return max(1, min(10, math.ceil(percentage / 10)))
+        return max(0, min(100, int(round(percentage))))
+
+    async def _async_write_speed(self, level: int) -> None:
+        """Write the speed into the field the active mode actually uses.
+
+        In a program (timer/cycle/environment) the device runs at ``maxSpeed`` —
+        that is what the controller's own speed setting changes while the
+        program keeps running. In manual mode it runs at ``mLevel``.
+        """
+        def mutate(obj: dict):
+            if is_auto(obj):
+                if self._actuator == "blower":
+                    level_auto = max(BLOWER_MIN_AUTO, level)
+                    if obj.get("minSpeed") is not None and obj["minSpeed"] > level_auto:
+                        obj["minSpeed"] = level_auto
+                    obj["maxSpeed"] = level_auto
+                else:
+                    obj["maxSpeed"] = level
+            else:
+                obj["mOnOff"] = 1
+                obj["mLevel"] = level
+            return True
+
+        await async_update_config_object(
+            self.hass, self._state, self._serial, self._model,
+            ["device", self._actuator], mutate,
+        )
+
     async def async_turn_on(self, percentage=None, preset_mode=None, **kwargs):
-        """Allume l'actionneur et applique la vitesse.
+        """Switch on and, when given, apply the speed.
 
         ``preset_mode`` is accepted but ignored (no preset is advertised). The
         signature MUST take ``(percentage, preset_mode)`` **positionally**: that
-        is how Home Assistant's ``fan.turn_on`` service calls the entity
-        (``components/fan/__init__.py``, ``async_handle_turn_on_service``:
-        ``await self.async_turn_on(percentage, preset_mode, **kwargs)``). With
-        only ``(percentage=None, **kwargs)`` the call raised a TypeError, i.e.
-        HTTP 500 — advertising the feature was not enough to make it usable.
+        is how Home Assistant's ``fan.turn_on`` service calls the entity.
         """
-        level = percentage if percentage is not None else 50
-        await async_set_config_field(
+        if percentage is not None:
+            await self._async_write_speed(self._to_level(percentage))
+            return
+
+        def mutate(obj: dict):
+            if is_auto(obj):
+                return False  # a running program decides when it is on
+            obj["mOnOff"] = 1
+            obj["mLevel"] = obj.get("mLevel") or (5 if self._levels == 10 else 50)
+            return True
+
+        await async_update_config_object(
             self.hass, self._state, self._serial, self._model,
-            ["device", self._actuator],
-            {"mOnOff": 1, "mLevel": int(level)},
+            ["device", self._actuator], mutate,
         )
 
     async def async_turn_off(self, **kwargs):
@@ -106,4 +168,7 @@ class MarsProFan(FanEntity):
         )
 
     async def async_set_percentage(self, percentage: int):
-        await self.async_turn_on(percentage=percentage)
+        if percentage == 0:
+            await self.async_turn_off()
+            return
+        await self._async_write_speed(self._to_level(percentage))

@@ -44,6 +44,9 @@ TARGET_NUMBERS = {
     ("alarm", "humi", "vmax"): ("Alarm Humidity Max", "%", 0, 100, 1),
     ("alarm", "vpd", "vmin"): ("Alarm VPD Min", "kPa", 0, 3, 0.1),
     ("alarm", "vpd", "vmax"): ("Alarm VPD Max", "kPa", 0, 3, 0.1),
+    # Speed range the inline blower uses in its program (environment/timer).
+    ("device", "blower", "minSpeed"): ("Blower Min Speed", "%", 25, 100, 5),
+    ("device", "blower", "maxSpeed"): ("Blower Max Speed", "%", 25, 100, 5),
 }
 
 # Active-target sensors: block -> (name, unit, device_class)
@@ -82,3 +85,17 @@ def is_day_target(state: dict, serial: str) -> bool | None:
     sensor = (devsta.get("data") or {}).get("sensor") or {}
     flag = sensor.get("isDayEnvTarget")
     return None if flag is None else bool(flag)
+
+
+# Actuator programs (`device.<actuator>.modeType`), per iClint/MarsHydroAPIDocs.
+# Manual mode is the field's absence.
+MODE_NAMES = {
+    1: "timer",
+    2: "cycle",
+    3: "environment (temperature)",
+    4: "environment (humidity)",
+    7: "environment (temperature priority)",
+    8: "environment (humidity priority)",
+    12: "timer (PPFD)",
+    13: "environment (temperature + humidity)",
+}

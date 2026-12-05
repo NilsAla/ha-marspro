@@ -10,7 +10,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .actuators import async_set_config_field
-from .climate_config import CONFIG_VERIFY_DELAY, TARGET_NUMBERS, config_value
+from .climate_config import CONFIG_VERIFY_DELAY, TARGET_NUMBERS, config_file, config_value
 from .const import DEVICE_CB43, DEVICE_IHUB10, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ class MarsProConfigNumber(NumberEntity):
         self._attr_native_min_value = vmin
         self._attr_native_max_value = vmax
         self._attr_native_step = step
-        if self._section == "alarm":
+        if self._section in ("alarm", "device"):
             self._attr_entity_category = EntityCategory.CONFIG
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self._serial)},
@@ -62,6 +62,11 @@ class MarsProConfigNumber(NumberEntity):
 
     @property
     def available(self):
+        # An actuator field may simply not be set yet (e.g. no minSpeed): the
+        # entity stays usable as long as its object exists.
+        if self._section == "device":
+            node = config_file(self._state, self._serial).get("device", {})
+            return isinstance(node, dict) and isinstance(node.get(self._block), dict)
         return self.native_value is not None
 
     async def async_set_native_value(self, value: float) -> None:
